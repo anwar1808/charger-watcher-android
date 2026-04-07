@@ -69,6 +69,45 @@ class ChargerService : Service() {
 
     // ── Data reading ──────────────────────────────────────────────────────────
 
+    /**
+     * Read charging current in amps.
+     *
+     * Priority:
+     *  1. sysfs current_now — most reliable across manufacturers, always in µA
+     *  2. BatteryManager API — spec says µA but some Huawei/OEM devices return mA;
+     *     we sanity-check: if the value is suspiciously small while charging (< 50 mA)
+     *     we treat it as already-in-mA and scale accordingly.
+     */
+    private fun readCurrentAmps(bm: BatteryManager, connected: Boolean): Double {
+        // 1. Try sysfs (covers Huawei/HarmonyOS and most OEMs)
+        val sysfsPaths = listOf(
+            "/sys/class/power_supply/Battery/current_now",
+            "/sys/class/power_supply/battery/current_now",
+            "/sys/class/power_supply/BAT/current_now",
+            "/sys/class/power_supply/BAT0/current_now"
+        )
+        for (path in sysfsPaths) {
+            try {
+                val raw = java.io.File(path).readText().trim().toLongOrNull() ?: continue
+                if (raw == Long.MIN_VALUE || raw == 0L) continue
+                // sysfs always µA; take absolute value (negative = discharging on some kernels)
+                return Math.abs(raw) / 1_000_000.0
+            } catch (_: Exception) {}
+        }
+
+        // 2. BatteryManager fallback
+        val raw = bm.getLongProperty(BATTERY_PROPERTY_CURRENT_NOW)
+        if (raw == Long.MIN_VALUE) return 0.0
+        val absRaw = Math.abs(raw)
+        // If value is tiny (< 50_000 µA = 50 mA) while we know charger is connected,
+        // the driver is likely returning mA instead of µA — scale up.
+        return if (connected && absRaw in 1..49_999) {
+            absRaw * 1000 / 1_000_000.0   // treat as mA → convert to A
+        } else {
+            absRaw / 1_000_000.0
+        }
+    }
+
     private fun updateChargerState(ctx: Context) {
         val bm = ctx.getSystemService(BATTERY_SERVICE) as BatteryManager
         val batteryIntent = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
@@ -80,12 +119,9 @@ class ChargerService : Service() {
         val voltageMv = batteryIntent?.getIntExtra(EXTRA_VOLTAGE, 0) ?: 0
         val voltageV = voltageMv / 1000.0
 
-        // Current in µA — may be negative on some devices when discharging
-        val currentUa = bm.getLongProperty(BATTERY_PROPERTY_CURRENT_NOW)
-        val currentA = Math.abs(currentUa) / 1_000_000.0
+        val currentA = readCurrentAmps(bm, connected)
 
-        val watts = if (currentUa != Long.MIN_VALUE && currentA > 0 && voltageV > 0)
-            voltageV * currentA else null
+        val watts = if (currentA > 0.01 && voltageV > 0) voltageV * currentA else null
 
         // Notify Flutter via broadcast
         val dataIntent = Intent(ACTION_DATA).apply {
